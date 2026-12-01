@@ -42,6 +42,8 @@ export interface SecretRequestInput {
   readonly placeholder: string;
   /** Masked, with a toggle to show it. */
   readonly secret: boolean;
+  /** May be left blank, as long as some value is given. */
+  readonly optional: boolean;
 }
 
 export function secretRequestInputs(
@@ -55,14 +57,16 @@ export function secretRequestInputs(
         label: item.label,
         placeholder: item.placeholder ?? resolve(SECRET_REQUEST_DEFAULT_PLACEHOLDER),
         secret: true,
+        optional: false,
       },
     ];
   }
   return item.fields.map((field) => ({
     key: field.name,
     label: field.label,
-    placeholder: field.placeholder ?? "",
+    placeholder: field.placeholder ?? (field.optional === true ? resolve(msg("Optional")) : ""),
     secret: field.secret !== false,
+    optional: field.optional === true,
   }));
 }
 
@@ -272,10 +276,11 @@ export function secretRequestAnswerInput(
         : undefined;
     return reference === undefined ? null : { ...base, answer: { type: "reference", reference } };
   }
-  const entries = secretRequestInputs(item).map(
-    (input) => [input.key, secretRequestValue(answer.values, input.key).trim()] as const,
-  );
-  if (entries.some(([, value]) => value.length === 0)) return null;
+  const entries = secretRequestInputs(item).flatMap((input) => {
+    const value = secretRequestValue(answer.values, input.key).trim();
+    return value.length === 0 && input.optional ? [] : [[input.key, value] as const];
+  });
+  if (entries.length === 0 || entries.some(([, value]) => value.length === 0)) return null;
   if (item.fields === undefined) {
     return { ...base, answer: { type: "save", secret: entries[0]?.[1] ?? "" } };
   }

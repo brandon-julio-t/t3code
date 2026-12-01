@@ -77,7 +77,11 @@ const withService = <A, E>(
   options: {
     readonly threadId?: ThreadId;
     readonly delivery?: "file";
-    readonly fields?: ReadonlyArray<{ readonly name: string; readonly label: string }>;
+    readonly fields?: ReadonlyArray<{
+      readonly name: string;
+      readonly label: string;
+      readonly optional?: boolean;
+    }>;
     readonly directory?: string;
     readonly runStatus?: string;
     readonly removeFails?: boolean;
@@ -561,6 +565,37 @@ it.effect("a fields request keeps each value apart and delivers one file per fie
         fields: [
           { name: "email", label: "Email" },
           { name: "password", label: "Password" },
+        ],
+      },
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a blank optional field is delivered as an empty file", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "secret-files-test-" });
+    yield* withService(
+      ({ service }) =>
+        Effect.gen(function* () {
+          const answer = (values: Record<string, string>) =>
+            service.answer({ threadId, turnItemId, answer: { type: "save", values } });
+          const missingRequired = yield* answer({ account: "42" }).pipe(Effect.flip);
+          assert.equal(missingRequired.reason, "fields_mismatch");
+
+          yield* answer({ password: "hunter2" });
+          const saved = yield* service.saveToFile({ threadId, turnItemId });
+          const files = "files" in saved ? saved.files : {};
+          assert.deepEqual(Object.keys(files), ["password", "account"]);
+          assert.equal(yield* fs.readFileString(files.password ?? ""), "hunter2");
+          assert.equal(yield* fs.readFileString(files.account ?? ""), "");
+        }),
+      {
+        delivery: "file",
+        directory,
+        fields: [
+          { name: "password", label: "Password" },
+          { name: "account", label: "Account ID", optional: true },
         ],
       },
     );

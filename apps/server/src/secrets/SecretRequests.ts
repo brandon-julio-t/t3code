@@ -50,7 +50,10 @@ type FieldName = string | undefined;
 const fieldNames = (item: SecretRequestItem): ReadonlyArray<FieldName> =>
   item.fields?.map((field) => field.name) ?? [undefined];
 
-/** The answer's value per field, or undefined when it does not answer exactly those fields. */
+/**
+ * The answer's value per field, or undefined when it does not answer exactly those fields.
+ * A blank optional field is stored empty so the agent still gets one file per field.
+ */
 function answerValues(
   item: SecretRequestItem,
   answer: Exclude<SecretRequestAnswerInput["answer"], { readonly type: "decline" }>,
@@ -59,14 +62,19 @@ function answerValues(
     return "secret" in answer ? [[undefined, answer.secret]] : undefined;
   if (!("values" in answer)) return undefined;
   const { values } = answer;
-  if (Object.keys(values).length !== item.fields.length) return undefined;
+  const names = new Set(item.fields.map((field) => field.name));
+  if (Object.keys(values).some((name) => !names.has(name))) return undefined;
   const entries: Array<readonly [string, string]> = [];
   for (const field of item.fields) {
-    const value = Object.hasOwn(values, field.name) ? values[field.name] : undefined;
+    const value = Object.hasOwn(values, field.name)
+      ? values[field.name]
+      : field.optional === true
+        ? ""
+        : undefined;
     if (value === undefined) return undefined;
     entries.push([field.name, value]);
   }
-  return entries;
+  return entries.some(([, value]) => value !== "") ? entries : undefined;
 }
 
 export class SecretRequests extends Context.Service<

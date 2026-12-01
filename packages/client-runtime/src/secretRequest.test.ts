@@ -9,6 +9,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   secretRequestAnswerInput,
+  secretRequestInputs,
   secretRequestDisplay,
   secretRequestFailureMessage,
   secretRequestLink,
@@ -65,6 +66,32 @@ describe("secretRequestAnswerInput", () => {
     // An unset field named like an Object.prototype member is empty, not that member.
     const named = { ...single, fields: [{ name: "constructor", label: "Key" }] } as const;
     expect(secretRequestAnswerInput(named as never, { type: "save", values: {} })).toBe(null);
+  });
+
+  it("leaves a blank optional field out but still needs every required one", () => {
+    const withId = {
+      ...login,
+      fields: [...login.fields, { name: "account", label: "Account ID", optional: true }],
+    } as const;
+    expect(
+      secretRequestAnswerInput(withId as never, {
+        type: "save",
+        values: { email: "a@acme.dev", password: "pw", account: " " },
+      }),
+    ).toEqual({
+      ...ids,
+      answer: { type: "save", values: { email: "a@acme.dev", password: "pw" } },
+    });
+    expect(
+      secretRequestAnswerInput(withId as never, { type: "save", values: { account: "42" } }),
+    ).toBe(null);
+    expect(secretRequestInputs(withId as never).map((input) => input.placeholder)).toEqual([
+      "",
+      "",
+      "Optional",
+    ]);
+    const allOptional = { ...single, fields: [{ name: "a", label: "A", optional: true }] } as const;
+    expect(secretRequestAnswerInput(allOptional as never, { type: "save", values: {} })).toBe(null);
   });
 });
 
