@@ -1,5 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 
+import { projectionOf } from "../ThreadCommands.ts";
 import { Provider, Story, Thread } from "../Story.ts";
 
 describe("Spec: Delegated Completion Delivery", () => {
@@ -86,6 +88,31 @@ describe("Spec: Delegated Completion Delivery", () => {
         Story.emit(Provider.turnCompleted(first)),
         Story.call(Provider.steerTurn, { threadId: parent }),
         Story.fail(Provider.steerTurn, Provider.steerDeclined()),
+
+        // A late failure may read the message after another worker has already requeued it.
+        Story.when({
+          _tag: "CommandBuilder",
+          label: "replay declined steer",
+          threadId: parent,
+          build: Effect.fn("ReplayDeclinedSteer")(function* (ctx, threadId) {
+            const projection = yield* projectionOf(ctx.orchestrator, threadId);
+            const message = projection.messages.find((m) => m.delegatedCompletion !== undefined)!;
+            return {
+              type: "message.dispatch" as const,
+              commandId: ctx.nextCommandId("late-decline"),
+              threadId,
+              messageId: message.id,
+              steerFollowUpOfRunId: message.runId!,
+              delegatedCompletion: message.delegatedCompletion!,
+              text: message.text,
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" as const },
+              createdBy: message.createdBy,
+              creationSource: message.creationSource,
+            };
+          }),
+        }),
+        Story.runs(parent, ["running", "queued"]),
 
         // Second child finishes while wake is queued -> batched into the same queued wake.
         Story.emit(Provider.assistantMessage(second, "RESULT_TWO")),

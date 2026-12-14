@@ -18,6 +18,7 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -2209,6 +2210,55 @@ it.effect("records a new thread and delegates work without reading the parent's 
     addHistory("provider_turns", "provider_turn_id", ["run_attempt_id"]);
     assert.isAtMost(readSteps(), shortSteps * 1.1);
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "queues concurrent retries of one scheduled message once and keeps later fires and user repeats",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("thread:scheduled-replay");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:scheduled-replay"),
+        threadId,
+        projectId: ProjectId.make("project:scheduled-replay"),
+        title: "Scheduled replay",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const send = (id: string, occurrence?: string, task = "review", text = "Review evidence") =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(id),
+          threadId,
+          messageId: MessageId.make(occurrence ?? id),
+          ...(occurrence === undefined ? {} : { scheduledTaskId: ScheduledTaskId.make(task) }),
+          text,
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+      yield* send("active");
+      yield* Effect.all([send("first", "fire-1"), send("retry", "fire-1")], { concurrency: 2 });
+      yield* send("replay", "fire-1");
+      yield* send("next", "fire-2");
+      yield* send("owner", "other-owner", "another-review");
+      yield* send("action", "other-action", "review", "Request missing evidence");
+      yield* send("user-1");
+      yield* send("user-2");
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      assert.deepEqual(
+        projection.runs.filter((r) => r.status === "queued").map((r) => r.userMessageId),
+        ["fire-1", "fire-2", "other-owner", "other-action", "user-1", "user-2"],
+      );
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("replays a thread.create receipt without changing the thread", () =>

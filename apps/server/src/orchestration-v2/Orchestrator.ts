@@ -8146,6 +8146,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         : undefined,
     );
+    // A retry can have a new command id, including a late steer failure that reads
+    // the message after recovery has already moved it to its own queued run.
+    const alreadyQueued =
+      (command.scheduledTaskId !== undefined || command.delegatedCompletion !== undefined) &&
+      projection.runs.some(
+        (run) => run.status === "queued" && run.userMessageId === command.messageId,
+      );
     if (command.steerFollowUpOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
       if (
@@ -8170,7 +8177,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return;
       }
     }
-    if (yield* isStaleQuestionWake(projection, command.messageId, command.notification)) {
+    if (
+      alreadyQueued ||
+      (yield* isStaleQuestionWake(projection, command.messageId, command.notification))
+    ) {
       yield* emit(
         events,
         command,
