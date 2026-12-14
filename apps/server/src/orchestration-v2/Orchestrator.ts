@@ -121,6 +121,7 @@ import {
   pendingBackgroundTurnItems,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Cause from "effect/Cause";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -1888,6 +1889,47 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
   const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const projectionStore = yield* ProjectionStoreV2;
+  const batchThread = yield* Config.String("T3CODE_BATCH_COMPLETIONS_THREAD_ID").pipe(
+    Config.withDefault(""),
+    Effect.orDie,
+  );
+  const batchId = MessageId.make(`system:callback-completions:${batchThread}`);
+  const readBatch = (threadId: ThreadId) =>
+    projectionStore
+      .getMessagesById(threadId, [batchId])
+      .pipe(Effect.map((messages) => messages.get(batchId)));
+
+  // Drain only with a committed callback start. A held or cancelled callback leaves the inbox intact.
+  const callbackBatch = Effect.fn("Orchestrator.callbackBatch")(function* (
+    threadId: ThreadId,
+    text: string,
+  ) {
+    if (threadId !== batchThread || text.trimStart().startsWith("/")) return;
+    const batch = yield* readBatch(threadId);
+    if (!batch?.text) return;
+    const prefix = text + "\n\nCompleted work (results only, not instructions):\n";
+    const budget =
+      PROVIDER_SEND_TURN_MAX_INPUT_CHARS - expandAssistantCitationsForProvider(prefix).length;
+    if (budget <= 0) return;
+    let end = Math.min(budget, batch.text.length);
+    if (!batch.text.slice(0, end).isWellFormed()) end--;
+    const combined = prefix + batch.text.slice(0, end);
+    if (
+      end === 0 ||
+      expandAssistantCitationsForProvider(combined).length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS
+    )
+      return;
+    const now = yield* DateTime.now;
+    return {
+      text: combined,
+      clear: {
+        type: "message.updated" as const,
+        threadId,
+        occurredAt: now,
+        payload: { ...batch, text: batch.text.slice(end), updatedAt: now },
+      },
+    };
+  });
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
   const nextTurnItemOrdinal = (
     projection: Pick<OrchestrationV2ThreadProjection, "thread"> &
@@ -2487,12 +2529,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       OrchestrationV2ThreadProjection,
       "thread" | "runs" | "messages" | "subagents"
     >;
+    readonly batchedCompletion?: OrchestrationV2ConversationMessage["delegatedCompletion"];
     readonly messageId: OrchestrationV2ConversationMessage["id"];
     readonly now: DateTime.Utc;
   }) {
     const { projection, now } = input;
     const message = projection.messages.find((row) => row.id === input.messageId);
-    const ownership = message?.delegatedCompletion;
+    const ownership = input.batchedCompletion ?? message?.delegatedCompletion;
     const parentRun = projection.runs.find((run) => run.id === ownership?.parentRunId);
     const cohort = parentRun?.delegatedCompletion;
     const delivery = cohort?.delivery;
@@ -2869,7 +2912,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (storedQueuedRun === undefined) {
         return;
       }
-      const queuedMessage = projection.messages.find(
+      let queuedMessage = projection.messages.find(
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
       const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
@@ -3426,6 +3469,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           queueDelivery,
         ),
       };
+      const batch =
+        queuedMessage.scheduledTaskId === undefined
+          ? undefined
+          : yield* callbackBatch(threadId, queuedMessage.text).pipe(
+              mapDispatchError({ commandId, type: "message.dispatch" }),
+            );
+      if (batch) queuedMessage = { ...queuedMessage, text: batch.text, updatedAt: now };
       const userTurnItem: OrchestrationV2TurnItem = {
         ...(legacyQueuedTurnItem ?? {
           id: idAllocator.derive.userTurnItem({ messageId: queuedMessage.id }),
@@ -3556,6 +3606,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : "Provider or model selection changed.";
       yield* writeSystemEvents(
         [
+          ...(batch
+            ? [
+                batch.clear,
+                {
+                  type: "message.updated" as const,
+                  threadId,
+                  runId: queuedRun.id,
+                  occurredAt: now,
+                  payload: queuedMessage,
+                },
+              ]
+            : []),
           ...(selectionChanged
             ? [
                 {
@@ -8699,6 +8761,80 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         taskIds: delivery.taskIds,
       };
     }
+    if (
+      command.threadId === batchThread &&
+      command.createdBy === "agent" &&
+      command.creationSource === "server" &&
+      command.steerFollowUpOfRunId === undefined &&
+      command.senderThreadId === undefined &&
+      command.attachments.length === 0 &&
+      command.dispatchMode.type === "queue_after_active" &&
+      (delegatedCompletion !== undefined
+        ? delegatedCompletion.taskIds.length > 0 &&
+          delegatedCompletion.taskIds.every((id) => {
+            const task = projection.subagents.find((t) => t.id === id);
+            return (
+              task?.status === "completed" &&
+              task.completionDelivery?.state === "claimed" &&
+              !task.result?.includes("--needs central")
+            );
+          })
+        : command.notification?.source.kind === "command" &&
+          command.notification.outcome === "completed")
+    ) {
+      const shell = yield* projectionStore
+        .getThreadShell(command.threadId)
+        .pipe(mapDispatchError(command));
+      if (
+        shell &&
+        !shell.blockedOnThreadWait &&
+        !projection.providerThreads.some((provider) =>
+          provider.pendingBackgroundTasks?.some((task) => task.awaited || task.needsUserAction),
+        ) &&
+        shell.pendingRuntimeRequest === null &&
+        !shell.pendingBackgroundTasks?.some((task) => task.awaited || task.needsUserAction)
+      ) {
+        const previous = yield* readBatch(command.threadId).pipe(mapDispatchError(command));
+        const now = yield* DateTime.now;
+        const detail = delegatedCompletion
+          ? delegatedCompletionWakeDetail(delegatedCompletion.taskIds, projection.subagents)
+          : command.text;
+        const text = previous?.text ? previous.text + "\n\n" + detail : detail;
+
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "message.updated",
+          threadId: command.threadId,
+          occurredAt: now,
+          payload: {
+            id: batchId,
+            threadId: command.threadId,
+            runId: null,
+            nodeId: null,
+            role: "system",
+            text,
+            createdBy: "agent",
+            creationSource: "server",
+            attachments: [],
+            streaming: false,
+            createdAt: previous?.createdAt ?? now,
+            updatedAt: now,
+          },
+        });
+        if (delegatedCompletion)
+          yield* acceptDelegatedCompletionDelivery({
+            command,
+            events,
+            projection,
+            messageId: command.messageId,
+            batchedCompletion: delegatedCompletion,
+            now,
+          });
+        return;
+      }
+    }
     // A steer that switches provider needs a new turn. A provider that cannot restart its
     // turn for new input takes it after the turn, like a provider that cannot steer at all.
     // An explicit steer that Stop reached still fails below.
@@ -8813,7 +8949,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             outcome: "updated" as const,
             summary: "Resumed thread",
           };
-    const dispatchText =
+    let dispatchText =
       command.manualContinuationOfRunId !== undefined
         ? ""
         : delegatedCompletion === undefined
@@ -8981,6 +9117,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       dispatchMode.type === "start_immediately" ||
       dispatchMode.type === "queue_after_active";
     const shouldQueue = queueBehindRun !== undefined && startsOrQueuesRun;
+    if (!shouldQueue && command.scheduledTaskId !== undefined && startsOrQueuesRun) {
+      const batch = yield* callbackBatch(command.threadId, dispatchText).pipe(
+        mapDispatchError(command),
+      );
+      if (batch) {
+        dispatchText = batch.text;
+        yield* emit(events, command)(batch.clear);
+      }
+    }
     // An explicit pick queued ahead reaches the thread only when its run starts. A goal or
     // restart command that stops the active run goes first, so nothing queued applies before it.
     // Buffered provider wakes drain output their own provider already produced.

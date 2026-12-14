@@ -1,4 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
+import { ScheduledTaskId } from "@t3tools/contracts";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 
 import { projectionOf } from "../ThreadCommands.ts";
@@ -6,6 +8,114 @@ import { Provider, Story, Thread } from "../Story.ts";
 
 describe("Spec: Delegated Completion Delivery", () => {
   const story = Story.make({ name: "delegated-completion" });
+
+  it.effect(
+    "batches successes only on the opted-in thread, once, at scheduled callback start",
+    () => {
+      const parent = Thread.ref("batch");
+      const child = Thread.ref("worker");
+      const other = Thread.ref("ordinary");
+      const callback = () =>
+        Thread.queue(parent, "callback", { scheduledTaskId: ScheduledTaskId.make("scheduled") });
+      const command = (target: typeof parent, outcome: "completed" | "failed") =>
+        Thread.queue(target, "command " + outcome, {
+          createdBy: "agent",
+          creationSource: "server",
+          notification: { source: { kind: "command" }, outcome, summary: "command" },
+        });
+      return story(
+        Story.runningTurn(parent, "start"),
+        Story.when(Thread.delegate(parent, "work", { as: child, completionWake: "always" })),
+        Story.turnStarts(child),
+        Story.emit(Provider.assistantMessage(child, "CHILD_DONE")),
+        Story.emit(Provider.turnCompleted(child)),
+        Story.runs(parent, ["running"]),
+        Story.when(Thread.queue(parent, "user"), callback(), command(parent, "completed")),
+        Story.runs(parent, ["running", "queued", "queued"]),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.turnStarts(parent, /^user$/),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.turnStarts(parent, /callback[\s\S]*CHILD_DONE[\s\S]*command completed/),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.when(callback()),
+        Story.turnStarts(
+          parent,
+          /^(?![\s\S]*CHILD_DONE)(?![\s\S]*command completed)[\s\S]*callback$/,
+        ),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.when(command(parent, "completed")),
+        Story.reconcile("shutdown"),
+        Story.reconcile("startup"),
+        Story.when(callback()),
+        Story.turnStarts(parent, /callback[\s\S]*command completed/),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.when(command(parent, "failed")),
+        Story.turnStarts(parent, /command failed/),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.runningTurn(other, "start"),
+        Story.when(command(other, "completed")),
+        Story.runs(other, ["running", "queued"]),
+      ).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({ env: { T3CODE_BATCH_COMPLETIONS_THREAD_ID: parent } }),
+          ),
+        ),
+      );
+    },
+  );
+
+  it.effect.each(["decision", "failure"] as const)(
+    "keeps a delegated %s immediate with batching enabled",
+    (kind) => {
+      const parent = Thread.ref("batch-alert");
+      const child = Thread.ref("alert-worker");
+      return story(
+        Story.runningTurn(parent, "start"),
+        Story.when(Thread.delegate(parent, "review", { as: child, completionWake: "always" })),
+        Story.turnStarts(child),
+        Story.emit(Provider.turnCompleted(parent)),
+        ...(kind === "decision"
+          ? [
+              Story.emit(Provider.assistantMessage(child, "--needs central")),
+              Story.emit(Provider.turnCompleted(child)),
+            ]
+          : [Story.emit(Provider.turnFailed(child, { message: "failed" }))]),
+        Story.turnStarts(parent, kind === "decision" ? /--needs central/ : /failed/),
+        Story.emit(Provider.turnCompleted(parent)),
+      ).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({ env: { T3CODE_BATCH_COMPLETIONS_THREAD_ID: parent } }),
+          ),
+        ),
+      );
+    },
+  );
+
+  it.effect("keeps the wake for a thread awaiting background work", () => {
+    const parent = Thread.ref("batch-wait");
+    return story(
+      Story.runningTurn(parent, "start"),
+      Story.emit(
+        Provider.backgroundTasks(parent, [{ taskId: "awaited", kind: "command", awaited: true }]),
+      ),
+      Story.when(
+        Thread.queue(parent, "finished", {
+          createdBy: "agent",
+          creationSource: "server",
+          notification: { source: { kind: "command" }, outcome: "completed", summary: "finished" },
+        }),
+      ),
+      Story.runs(parent, ["running", "queued"]),
+    ).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({ env: { T3CODE_BATCH_COMPLETIONS_THREAD_ID: parent } }),
+        ),
+      ),
+    );
+  });
 
   it.effect("waits for an unread child steer before waking the parent", () => {
     const parent = Thread.ref("steer-parent");
